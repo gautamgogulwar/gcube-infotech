@@ -12,3 +12,4 @@ emulator-data/
 next-env.d.ts
 *.tsbuildinfo
 service-account*.json
+.DS_Store
