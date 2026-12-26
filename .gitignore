@@ -1,0 +1,14 @@
+node_modules/
+.next/
+out/
+.env.local
+.env.*.local
+*.log
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+emulator-data/
+next-env.d.ts
+*.tsbuildinfo
+service-account*.json

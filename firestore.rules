@@ -1,0 +1,166 @@
+rules_version = '2';
+
+// G-Cube Infotech — Firestore security rules
+//
+// Collections
+//   products/{id}                 product listings (public can read only PUBLISHED ones)
+//   products/{id}/private/{doc}   internal-only data (purchase price, notes) — admin only
+//   products/{id}/history/{id}    admin-only activity timeline (added / updated / sold / removed)
+//   productStats/{id}             per-product view / WhatsApp-click counters
+//   events/{id}                   activity log (product views, WhatsApp clicks) — write-once
+//   settings/public               WhatsApp number & contact details shown on the site
+//   meta/featured                 index of featured product IDs (enforces the 15-featured limit)
+//   admins/{uid}                  allow-list of administrator accounts (managed in console only)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function str(v, min, max) {
+      return v is string && v.size() >= min && v.size() <= max;
+    }
+
+    function optStr(d, key, max) {
+      return !(key in d) || d[key] == null || str(d[key], 0, max);
+    }
+
+    function validProduct(d) {
+      return d.keys().hasAll(['category', 'brand', 'model', 'specs', 'status',
+                              'availability', 'images', 'createdAt', 'updatedAt'])
+        && str(d.category, 1, 60)
+        && str(d.brand, 1, 60)
+        && str(d.model, 1, 120)
+        && d.specs is map
+        && d.images is list && d.images.size() <= 12
+        && d.status in ['draft', 'published', 'removed']
+        && d.availability in ['available', 'sold']
+        && optStr(d, 'condition', 60)
+        && optStr(d, 'warranty', 200)
+        && optStr(d, 'description', 2000)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp
+        && (!('sortOrder' in d) || d.sortOrder is number)
+        && (!('featuredOrder' in d) || d.featuredOrder == null || d.featuredOrder is number)
+        // A listing cannot be published without at least one image.
+        && (d.status != 'published' || d.images.size() > 0)
+        // Prices must never live on the public document.
+        && !('price' in d) && !('costPrice' in d) && !('sellingPrice' in d);
+    }
+
+    // ---- Featured limit -------------------------------------------------------------
+    // meta/featured.ids is a map {productId: true} of every featured product, capped at
+    // MAX_FEATURED. Every write that turns a product's `featured` flag on or off must update
+    // the index in the same batch (and vice versa), so the cap cannot be bypassed.
+    function maxFeatured() { return 15; }
+    function featuredIndexPath() { return /databases/$(database)/documents/meta/featured; }
+    function inIndexAfter(productId) {
+      return existsAfter(featuredIndexPath()) && (productId in getAfter(featuredIndexPath()).data.ids);
+    }
+    function isFeatured(d) { return d.get('featured', false) == true; }
+    function featuredFlagSynced(productId, before, after) {
+      return before == after || inIndexAfter(productId) == after;
+    }
+
+    match /meta/featured {
+      allow read: if isAdmin();
+      allow delete: if false;
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['ids', 'changed', 'updatedAt'])
+        && request.resource.data.ids is map
+        && request.resource.data.ids.size() <= maxFeatured()
+        && str(request.resource.data.changed, 1, 64)
+        // exactly one product entry may change per write…
+        && (resource == null
+              ? request.resource.data.ids.keys().hasOnly([request.resource.data.changed])
+              : request.resource.data.ids.diff(resource.data.ids).affectedKeys().hasOnly([request.resource.data.changed]))
+        // …and it must match that product's featured flag after the write.
+        && (request.resource.data.changed in request.resource.data.ids) == (
+              existsAfter(/databases/$(database)/documents/products/$(request.resource.data.changed))
+              && isFeatured(getAfter(/databases/$(database)/documents/products/$(request.resource.data.changed)).data));
+    }
+
+    match /admins/{uid} {
+      // Lets the signed-in admin confirm their own status. Never writable from the client.
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /products/{productId} {
+      allow read: if resource.data.status == 'published' || isAdmin();
+      allow create: if isAdmin() && validProduct(request.resource.data)
+        && featuredFlagSynced(productId, false, isFeatured(request.resource.data));
+      allow update: if isAdmin() && validProduct(request.resource.data)
+        && featuredFlagSynced(productId, isFeatured(resource.data), isFeatured(request.resource.data));
+      allow delete: if isAdmin() && !inIndexAfter(productId);
+
+      match /private/{docId} {
+        allow read, write: if isAdmin();
+      }
+
+      // Admin-only activity timeline: added, updated, sold, removed… (never public)
+      match /history/{entryId} {
+        allow read, create, delete: if isAdmin();
+        allow update: if false;
+      }
+    }
+
+    match /productStats/{productId} {
+      allow read, create, delete: if isAdmin();
+
+      // Visitors may only add exactly +1 (or 0) to a counter of a published product.
+      allow update: if isAdmin() || (
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['views', 'enquiryClicks', 'lastActivityAt'])
+        && request.resource.data.views is int
+        && request.resource.data.enquiryClicks is int
+        && request.resource.data.views - resource.data.views in [0, 1]
+        && request.resource.data.enquiryClicks - resource.data.enquiryClicks in [0, 1]
+        && request.resource.data.lastActivityAt == request.time
+        && get(/databases/$(database)/documents/products/$(productId)).data.status == 'published'
+      );
+    }
+
+    match /events/{eventId} {
+      allow read, delete: if isAdmin();
+      allow update: if false;
+      // Anonymous, write-once activity events. No personal data is accepted.
+      allow create: if request.resource.data.keys().hasOnly(
+            ['type', 'productId', 'productName', 'category', 'enquiryType', 'device', 'createdAt'])
+        && request.resource.data.keys().hasAll(['type', 'enquiryType', 'device', 'createdAt'])
+        && request.resource.data.type in ['product_view', 'whatsapp_click']
+        && request.resource.data.enquiryType in ['product', 'general', 'similar', 'none']
+        && request.resource.data.device in ['mobile', 'tablet', 'desktop']
+        && request.resource.data.createdAt == request.time
+        && (!('productId' in request.resource.data) || request.resource.data.productId == null
+            || str(request.resource.data.productId, 1, 64))
+        && optStr(request.resource.data, 'productName', 200)
+        && optStr(request.resource.data, 'category', 60);
+    }
+
+    match /settings/public {
+      allow read: if true;
+      allow write: if isAdmin()
+        && request.resource.data.keys().hasOnly(
+             ['whatsappNumber', 'phone', 'email', 'businessHours', 'address', 'updatedAt'])
+        && request.resource.data.whatsappNumber is string
+        && request.resource.data.whatsappNumber.matches('^[0-9]{8,15}$')
+        && optStr(request.resource.data, 'phone', 40)
+        && optStr(request.resource.data, 'email', 120)
+        && optStr(request.resource.data, 'businessHours', 200)
+        && optStr(request.resource.data, 'address', 300);
+    }
+
+    // Everything else is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

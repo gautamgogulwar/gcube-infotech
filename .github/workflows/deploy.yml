@@ -1,0 +1,41 @@
+# Builds the site and deploys it (plus Firestore/Storage security rules) to Firebase
+# on every push to main. Needs one repository secret: FIREBASE_SERVICE_ACCOUNT (see LAUNCH.md).
+name: Deploy to Firebase
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run typecheck && npm run lint
+
+      # Public Firebase config comes from .env (committed; not secret).
+      - name: Build static site
+        run: npm run build
+
+      - name: Deploy hosting + security rules
+        env:
+          SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/sa.json"
+          printf '%s' "$SERVICE_ACCOUNT" > "$GOOGLE_APPLICATION_CREDENTIALS"
+          npx firebase deploy --only hosting,firestore,storage \
+            --project gcube-infotech --non-interactive
+          rm -f "$GOOGLE_APPLICATION_CREDENTIALS"
